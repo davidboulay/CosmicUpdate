@@ -67,6 +67,11 @@ pub struct Window {
     installing: bool,
     install_progress: Option<f32>,
     install_error: Option<String>,
+    /// An install was requested while a check was still running. We can't act on
+    /// the in-flight (stale) package list, so the request is held here and fired
+    /// the moment the fresh report lands — otherwise the click is swallowed and
+    /// the user has to press the button a second time.
+    install_pending: bool,
     /// Persisted settings handle (None if the config backend is unavailable).
     config: Option<cosmic_config::Config>,
     /// Whether to auto-install newer releases of the applet itself.
@@ -120,6 +125,27 @@ impl Window {
             let report = backend::check_for_updates(refresh).await;
             cosmic::Action::App(Message::Checked(report))
         })
+    }
+
+    /// Kick off the in-place install of everything currently in `report`.
+    /// Callers must have ruled out `installing` / an empty report first.
+    fn start_install(&mut self) -> app::Task<Message> {
+        self.installing = true;
+        self.install_progress = None;
+        self.install_error = None;
+        let system_ids: Vec<String> = self
+            .report
+            .system
+            .iter()
+            .map(|i| i.package_id.clone())
+            .collect();
+        let flatpak = !self.report.flatpak.is_empty();
+        cosmic::task::stream(backend::install_updates(system_ids, flatpak).map(|ev| {
+            cosmic::Action::App(match ev {
+                backend::InstallEvent::Progress(p) => Message::InstallProgress(p),
+                backend::InstallEvent::Done(r) => Message::Installed(r),
+            })
+        }))
     }
 
     /// Query GitHub for the latest release tag in the background.
@@ -211,6 +237,7 @@ impl cosmic::Application for Window {
             installing: false,
             install_progress: None,
             install_error: None,
+            install_pending: false,
             config,
             auto_update,
             show_settings: false,
@@ -335,28 +362,29 @@ impl cosmic::Application for Window {
                         .strftime("%H:%M")
                         .to_string(),
                 );
+                // Honour an install that was clicked while this check was in
+                // flight, now that the list it will act on is current.
+                if std::mem::take(&mut self.install_pending)
+                    && !self.installing
+                    && self.report.total() > 0
+                {
+                    return self.start_install();
+                }
                 Task::none()
             }
             Message::Install => {
-                if self.installing || self.checking || self.report.total() == 0 {
+                if self.installing || self.install_pending || self.report.total() == 0 {
                     return Task::none();
                 }
-                self.installing = true;
-                self.install_progress = None;
-                self.install_error = None;
-                let system_ids: Vec<String> = self
-                    .report
-                    .system
-                    .iter()
-                    .map(|i| i.package_id.clone())
-                    .collect();
-                let flatpak = !self.report.flatpak.is_empty();
-                cosmic::task::stream(backend::install_updates(system_ids, flatpak).map(|ev| {
-                    cosmic::Action::App(match ev {
-                        backend::InstallEvent::Progress(p) => Message::InstallProgress(p),
-                        backend::InstallEvent::Done(r) => Message::Installed(r),
-                    })
-                }))
+                // A check is still running — typically because the user hit
+                // "Check for updates" moments earlier. Installing from the list
+                // it is about to replace would use stale package ids, so queue
+                // the request and let `Checked` start it against fresh data.
+                if self.checking {
+                    self.install_pending = true;
+                    return Task::none();
+                }
+                self.start_install()
             }
             Message::InstallProgress(p) => {
                 self.install_progress = Some(p);
@@ -648,19 +676,27 @@ impl cosmic::Application for Window {
             );
             content = content.push(padded_control(divider::horizontal::default()));
 
-            if self.installing {
+            if self.installing || self.install_pending {
                 // Show progress in place of the action buttons while installing.
+                // A queued install (clicked mid-check) shows the same treatment
+                // so the press is visibly acknowledged rather than looking inert.
                 let bar: Element<'_, Message> = match self.install_progress {
-                    Some(p) => cosmic::widget::progress_bar::determinate_linear(p)
-                        .width(Length::Fill)
-                        .into(),
-                    None => cosmic::widget::progress_bar::indeterminate_linear()
+                    Some(p) if self.installing => {
+                        cosmic::widget::progress_bar::determinate_linear(p)
+                            .width(Length::Fill)
+                            .into()
+                    }
+                    _ => cosmic::widget::progress_bar::indeterminate_linear()
                         .width(Length::Fill)
                         .into(),
                 };
-                let label = match self.install_progress {
-                    Some(p) => format!("Installing updates… {:.0}%", p * 100.0),
-                    None => "Installing updates…".to_string(),
+                let label = if self.install_pending {
+                    "Waiting for the check to finish…".to_string()
+                } else {
+                    match self.install_progress {
+                        Some(p) => format!("Installing updates… {:.0}%", p * 100.0),
+                        None => "Installing updates…".to_string(),
+                    }
                 };
                 content = content.push(padded_control(
                     column![text::body(label), bar].spacing(space_xxs),
