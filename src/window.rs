@@ -24,7 +24,7 @@ use cosmic::applet::token::subscription::{
 };
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 
-use crate::backend::{self, UpdateItem, UpdateReport};
+use crate::backend::{self, Action, UpdateItem, UpdateReport};
 use crate::updater;
 
 static AUTOSIZE_MAIN_ID: LazyLock<Id> = LazyLock::new(|| Id::new("updates-autosize-main"));
@@ -133,10 +133,11 @@ impl Window {
         self.installing = true;
         self.install_progress = None;
         self.install_error = None;
+        // Only upgrades and new installs go to PackageKit; removals and
+        // held-back packages are resolved by apt itself (see `Action`).
         let system_ids: Vec<String> = self
             .report
-            .system
-            .iter()
+            .installable_system()
             .map(|i| i.package_id.clone())
             .collect();
         let flatpak = !self.report.flatpak.is_empty();
@@ -185,13 +186,21 @@ impl Window {
         icon::from_svg_bytes(bytes).icon().size(size)
     }
 
-    fn section(&self, title: &str, items: &[UpdateItem]) -> Option<Element<'_, Message>> {
+    fn section(
+        &self,
+        title: &str,
+        note: Option<&str>,
+        items: &[&UpdateItem],
+    ) -> Option<Element<'_, Message>> {
         if items.is_empty() {
             return None;
         }
         let Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
 
         let mut col = column![text::heading(format!("{title} ({})", items.len()))].spacing(space_xxs);
+        if let Some(note) = note {
+            col = col.push(text::caption(note.to_string()));
+        }
         for item in items {
             let mut info = column![text::body(item.name.clone())];
             let secondary = if item.summary.is_empty() {
@@ -659,11 +668,31 @@ impl cosmic::Application for Window {
         // Update sections.
         let mut sections = column![].spacing(space_s);
         let mut any = false;
-        if let Some(s) = self.section("System", &self.report.system) {
+        let system: Vec<&UpdateItem> = self.report.installable_system().collect();
+        if let Some(s) = self.section("System", None, &system) {
             sections = sections.push(s);
             any = true;
         }
-        if let Some(s) = self.section("Flatpak", &self.report.flatpak) {
+        let flatpak: Vec<&UpdateItem> = self.report.flatpak.iter().collect();
+        if let Some(s) = self.section("Flatpak", None, &flatpak) {
+            sections = sections.push(s);
+            any = true;
+        }
+        let removals: Vec<&UpdateItem> = self.report.system_with(Action::Remove).collect();
+        if let Some(s) = self.section(
+            "Will be removed",
+            Some("Superseded packages apt removes as part of the update."),
+            &removals,
+        ) {
+            sections = sections.push(s);
+            any = true;
+        }
+        let blocked: Vec<&UpdateItem> = self.report.system_with(Action::Blocked).collect();
+        if let Some(s) = self.section(
+            "Held back",
+            Some("Not upgradable right now; left untouched."),
+            &blocked,
+        ) {
             sections = sections.push(s);
             any = true;
         }

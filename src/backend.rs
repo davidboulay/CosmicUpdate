@@ -18,6 +18,39 @@ pub enum Source {
     Flatpak,
 }
 
+/// What PackageKit intends to do with a package when the update list is
+/// applied. aptcc's `GetUpdates` resolves a full dist-upgrade, so alongside
+/// plain upgrades it also reports packages that will be newly pulled in,
+/// removed (e.g. superseded by a renamed driver series) or held back.
+/// Only `Update` and `Install` ids may be handed to `UpdatePackages`: passing
+/// a `Remove` id asks apt to *install* that package, which collides with its
+/// replacement and fails the whole transaction with "unmet dependencies".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Update,
+    Install,
+    Remove,
+    Blocked,
+}
+
+impl Action {
+    /// Whether this item should be part of the install transaction.
+    pub fn installable(self) -> bool {
+        matches!(self, Action::Update | Action::Install)
+    }
+
+    /// Map a PackageKit `PkInfoEnum` (low 16 bits of the `Package` signal's
+    /// `info`; aptcc packs the update severity into the high bits).
+    fn from_pk_info(info: u32) -> Self {
+        match info & 0xFFFF {
+            9 => Action::Blocked,        // PK_INFO_ENUM_BLOCKED (kept back)
+            12 => Action::Install,       // PK_INFO_ENUM_INSTALLING (new package)
+            13 | 15 => Action::Remove,   // PK_INFO_ENUM_REMOVING / OBSOLETING
+            _ => Action::Update,
+        }
+    }
+}
+
 /// A single pending update.
 #[derive(Debug, Clone)]
 pub struct UpdateItem {
@@ -29,6 +62,7 @@ pub struct UpdateItem {
     /// to drive an in-place update transaction. Empty for flatpak (which we
     /// update as a whole).
     pub package_id: String,
+    pub action: Action,
 }
 
 /// Progress events emitted while installing updates.
@@ -50,8 +84,18 @@ pub struct UpdateReport {
 }
 
 impl UpdateReport {
+    /// Number of updates that will actually be installed. Removals and
+    /// held-back packages are side effects of the upgrade, not updates.
     pub fn total(&self) -> usize {
-        self.system.len() + self.flatpak.len()
+        self.installable_system().count() + self.flatpak.len()
+    }
+
+    pub fn installable_system(&self) -> impl Iterator<Item = &UpdateItem> {
+        self.system.iter().filter(|i| i.action.installable())
+    }
+
+    pub fn system_with(&self, action: Action) -> impl Iterator<Item = &UpdateItem> {
+        self.system.iter().filter(move |i| i.action == action)
     }
 }
 
@@ -139,17 +183,25 @@ async fn pk_get_updates(conn: &zbus::Connection) -> zbus::Result<Vec<UpdateItem>
         tokio::select! {
             Some(sig) = packages.next() => {
                 if let Ok(args) = sig.args() {
+                    let action = Action::from_pk_info(*args.info());
                     // package_id is "name;version;arch;data"
                     let id = args.package_id().to_string();
                     let mut parts = id.splitn(4, ';');
                     let name = parts.next().unwrap_or_default().to_string();
-                    let version = parts.next().unwrap_or_default().to_string();
+                    // For a removal the id carries the (never-installed)
+                    // candidate version, which would only mislead.
+                    let version = if action == Action::Remove {
+                        String::new()
+                    } else {
+                        parts.next().unwrap_or_default().to_string()
+                    };
                     items.push(UpdateItem {
                         name,
                         version,
                         summary: args.summary().to_string(),
                         source: Source::System,
                         package_id: id,
+                        action,
                     });
                 }
             }
@@ -261,6 +313,7 @@ async fn flatpak_updates() -> Result<Vec<UpdateItem>, String> {
             summary: String::new(),
             source: Source::Flatpak,
             package_id: String::new(),
+            action: Action::Update,
         });
     }
     items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
