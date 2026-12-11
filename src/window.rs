@@ -37,6 +37,8 @@ const AUTO_UPDATE_KEY: &str = "auto-update";
 /// a release is mis-versioned (its binary reports an older version than its tag,
 /// so it always looks "newer"): we only auto-apply a given tag once.
 const LAST_AUTO_UPDATE_KEY: &str = "last-auto-update";
+/// Config key for the "monochrome panel icon" toggle.
+const MONOCHROME_KEY: &str = "monochrome-icon";
 
 /// Where the applet's own version sits relative to the latest GitHub release.
 #[derive(Debug, Clone)]
@@ -52,6 +54,8 @@ enum ReleaseStatus {
 
 // Status badges with the colour baked in: a dark-yellow seal with an up-arrow
 // when updates are pending, and a green seal with a checkmark when up to date.
+// Each is a single filled path, so in monochrome mode the same SVG is drawn as
+// a symbolic icon and tinted with the panel's foreground colour instead.
 const ICON_AVAILABLE_SVG: &[u8] = include_bytes!("../icons/updates-available.svg");
 const ICON_UP_TO_DATE_SVG: &[u8] = include_bytes!("../icons/updates-ok.svg");
 
@@ -85,6 +89,9 @@ pub struct Window {
     /// The release tag we've already auto-installed (persisted), so a
     /// mis-versioned release can't loop us into re-applying it forever.
     last_auto_update: Option<String>,
+    /// Draw the status badge as a symbolic icon that follows the panel's
+    /// foreground colour, instead of the coloured yellow/green badge.
+    monochrome: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +115,7 @@ pub enum Message {
     CheckRelease,
     ReleaseChecked(Result<String, String>),
     SetAutoUpdate(bool),
+    SetMonochrome(bool),
     /// Download and install the given release tag of the applet, then relaunch.
     SelfUpdate(String),
     /// Carries the tag that was installed and the path of the replaced binary.
@@ -176,14 +184,18 @@ impl Window {
         }
     }
 
-    /// The coloured status badge, sized for the given pixel size.
+    /// The status badge, sized for the given pixel size: coloured, or
+    /// symbolic (tinted with the theme's foreground) in monochrome mode.
     fn status_icon(&self, size: u16) -> cosmic::widget::icon::Icon {
         let bytes: &'static [u8] = if self.report.total() > 0 {
             ICON_AVAILABLE_SVG
         } else {
             ICON_UP_TO_DATE_SVG
         };
-        icon::from_svg_bytes(bytes).icon().size(size)
+        icon::from_svg_bytes(bytes)
+            .symbolic(self.monochrome)
+            .icon()
+            .size(size)
     }
 
     fn section(
@@ -235,6 +247,10 @@ impl cosmic::Application for Window {
             .as_ref()
             .and_then(|c| c.get::<String>(LAST_AUTO_UPDATE_KEY).ok())
             .filter(|s| !s.is_empty());
+        let monochrome = config
+            .as_ref()
+            .and_then(|c| c.get::<bool>(MONOCHROME_KEY).ok())
+            .unwrap_or(false);
 
         let mut window = Self {
             core,
@@ -253,6 +269,7 @@ impl cosmic::Application for Window {
             release: ReleaseStatus::Unknown,
             self_updating: false,
             last_auto_update,
+            monochrome,
         };
         // Populate counts on startup from cached data (no polkit prompt), and
         // learn whether a newer applet release exists (auto-updating if enabled).
@@ -476,6 +493,15 @@ impl cosmic::Application for Window {
                     let tag = tag.clone();
                     self.self_updating = true;
                     return Self::do_self_update(tag);
+                }
+                Task::none()
+            }
+            Message::SetMonochrome(on) => {
+                self.monochrome = on;
+                if let Some(cfg) = &self.config
+                    && let Err(e) = cfg.set(MONOCHROME_KEY, on)
+                {
+                    tracing::warn!("could not persist monochrome-icon setting: {e}");
                 }
                 Task::none()
             }
@@ -780,8 +806,8 @@ impl cosmic::Application for Window {
 }
 
 impl Window {
-    /// The settings panel: version, applet self-update check, and the
-    /// auto-update toggle.
+    /// The settings panel: version, applet self-update check, the
+    /// auto-update toggle, and the panel icon style.
     fn settings_view(&self) -> Element<'_, Message> {
         let Spacing {
             space_xxs,
@@ -850,12 +876,27 @@ impl Window {
             toggler(self.auto_update).on_toggle(Message::SetAutoUpdate),
         );
 
-        // Spell out that this panel is about the applet itself, not the system
-        // and app updates the main view tracks.
+        // Spell out that the update controls are about the applet itself, not
+        // the system and app updates the main view tracks.
         let subtitle = padded_control(text::caption(
             "Updates for the applet itself — separate from the system & app updates it lists.",
         ))
         .padding([0, space_m]);
+
+        // Panel icon style: coloured badge or a symbolic one that matches the
+        // other panel icons.
+        let monochrome_row = settings::item_row(vec![
+            column![
+                text::body("Monochrome panel icon"),
+                text::caption("Follow the panel's text color instead of yellow/green."),
+            ]
+            .width(Length::Fill)
+            .into(),
+            toggler(self.monochrome)
+                .on_toggle(Message::SetMonochrome)
+                .into(),
+        ])
+        .align_y(Alignment::Center);
 
         let content = column![
             header,
@@ -865,6 +906,8 @@ impl Window {
             padded_control(status_col).padding([space_xxs, space_m]),
             padded_control(divider::horizontal::default()),
             padded_control(auto_row),
+            padded_control(divider::horizontal::default()),
+            padded_control(monochrome_row),
         ]
         .spacing(space_xxs);
 

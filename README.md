@@ -39,6 +39,9 @@ be added to the COSMIC panel or dock like any built-in applet.
     downloaded (the prebuilt binary, same as `install.sh`), installed over the
     running binary, and the applet relaunches into it. The check runs on startup
     and every few hours. The setting is persisted via `cosmic-config`.
+  - **"Monochrome panel icon"** — draws the badge as a symbolic icon tinted
+    with the panel's foreground color (white or black, like the other tray
+    icons) instead of the yellow/green colored badge. Persisted the same way.
 
 The applet also listens for PackageKit's `UpdatesChanged` signal, so when
 updates are installed elsewhere (e.g. the COSMIC Store) the badge refreshes
